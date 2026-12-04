@@ -262,13 +262,14 @@ crypt::remove(){
     crypt::__${_backend}_remove "${_uri}"
 }
 
-# move a key to a new location
-# both locations must use the same backend
+# make the key at _old available at _new as well, without removing _old.
+# fails if anything already exists at _new. used by rename, which only
+# removes the old location once the guest itself has been renamed
 #
 # @param string _old current key location
-# @param string _new new key location
+# @param string _new additional key location
 #
-crypt::move(){
+crypt::link(){
     local _old="$1"
     local _new="$2"
     local _backend _new_backend
@@ -281,7 +282,7 @@ crypt::move(){
         return 1
     fi
 
-    crypt::__${_backend}_move "${_old}" "${_new}"
+    crypt::__${_backend}_link "${_old}" "${_new}"
 }
 
 # get the list of encryption roots that we manage keys for on behalf of a guest.
@@ -349,10 +350,12 @@ crypt::is_encrypted(){
 
 # check that a key unlocks all encryption roots of a guest, without loading it.
 # zfs can only verify a key for a root that isn't loaded yet, so loaded roots
-# are skipped
+# are skipped. 'vm start' uses this to report a missing, unsafe or wrong key
+# in the terminal while leaving the actual load to vm::run, which owns
+# unloading the key again. image provision passes the key of the image
 #
 # @param string _name the guest name
-# @param string _uri the key location
+# @param optional string _uri the key location (default: the guest key)
 # @return success if the key is correct
 #
 crypt::verify(){
@@ -361,8 +364,15 @@ crypt::verify(){
     local _vols _vol
 
     VM_CRYPT_ERROR=""
-    crypt::check "${_uri}" || return 1
+
+    if [ -z "${_uri}" ]; then
+        crypt::enabled || return 0
+        crypt::key_uri "_uri" "${_name}"
+    fi
+
     crypt::volumes "_vols" "${_name}"
+    [ -n "${_vols}" ] || return 0
+    crypt::check "${_uri}" || return 1
 
     for _vol in ${_vols}; do
         [ "$(zfs get -Ho value keystatus "${_vol}" 2>/dev/null)" = "available" ] && continue
@@ -633,19 +643,6 @@ crypt::__file_check(){
     return 0
 }
 
-# see if a key file exists
-#
-# @private
-# @param string _uri the key location
-#
-crypt::__file_exists(){
-    local _uri="$1"
-    local _path
-
-    crypt::__file_path "_path" "${_uri}" || return 1
-    [ -e "${_path}" ]
-}
-
 # write a key file
 # printf is a builtin, so the key never appears in a process argument list
 #
@@ -716,27 +713,44 @@ crypt::__file_remove(){
     fi
 }
 
-# move a key file
+# see if anything exists at a key file location
+#
+# @private
+# @param string _uri the key location
+#
+crypt::__file_exists(){
+    local _uri="$1"
+    local _path
+
+    crypt::__file_path "_path" "${_uri}" || return 1
+    [ -e "${_path}" ] || [ -L "${_path}" ]
+}
+
+# hard link a key file to a second name in a safe directory.
+# link(1) never replaces an existing entry, so a key that appears at the
+# new location in the meantime is left alone
 #
 # @private
 # @param string _old current key location
-# @param string _new new key location
+# @param string _new additional key location
 #
-crypt::__file_move(){
+crypt::__file_link(){
     local _old="$1"
     local _new="$2"
     local _old_path _new_path
 
     crypt::__file_path "_old_path" "${_old}" || return 1
     crypt::__file_path "_new_path" "${_new}" || return 1
+    crypt::__file_check "${_old}" || return 1
+    crypt::__safe_directory "${_new_path%/*}" create || return 1
 
-    if [ -e "${_new_path}" ]; then
+    if crypt::__file_exists "${_new}"; then
         VM_CRYPT_ERROR="encryption key ${_new_path} already exists"
         return 1
     fi
 
-    if ! mv "${_old_path}" "${_new_path}" >/dev/null 2>&1; then
-        VM_CRYPT_ERROR="failed to move encryption key ${_old_path} to ${_new_path}"
+    if ! link "${_old_path}" "${_new_path}" 2>/dev/null; then
+        VM_CRYPT_ERROR="failed to link encryption key ${_old_path} to ${_new_path}"
         return 1
     fi
 }
